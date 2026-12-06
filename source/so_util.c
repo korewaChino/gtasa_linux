@@ -81,43 +81,43 @@ void so_free_temp(so_module *mod) {
 void so_finalize(so_module *mod) {
   // Linux maps the image directly into its final address range.  Apply the
   // final ELF segment permissions after relocations and hooks are complete.
-  const size_t num_pages = mod->load_size / 0x1000;
-  uint8_t *is_x_page = calloc(num_pages, 1);
-  if (!is_x_page) fatal_error("Error: out of memory in so_finalize");
+  const size_t page_size = (size_t)sysconf(_SC_PAGESIZE);
+  const size_t num_pages = ALIGN_MEM(mod->load_size, page_size) / page_size;
+  uint8_t *page_prot = calloc(num_pages, 1);
+  if (!page_prot) fatal_error("Error: out of memory in so_finalize");
 
   for (int i = 0; i < mod->phnum; i++) {
     const Elf64_Phdr *p = &mod->phdr[i];
-    if (p->p_type != PT_LOAD || (p->p_flags & PF_X) != PF_X)
+    if (p->p_type != PT_LOAD || p->p_memsz == 0)
       continue;
-    const size_t first = p->p_vaddr / 0x1000;
-    const size_t last = (ALIGN_MEM(p->p_vaddr + p->p_memsz, 0x1000) / 0x1000) - 1;
+    uint8_t prot_bits = PROT_READ;
+    if (p->p_flags & PF_W) prot_bits |= PROT_WRITE;
+    if (p->p_flags & PF_X) prot_bits |= PROT_EXEC;
+    const size_t first = p->p_vaddr / page_size;
+    const size_t last = (ALIGN_MEM(p->p_vaddr + p->p_memsz, page_size) / page_size) - 1;
     for (size_t pg = first; pg <= last && pg < num_pages; pg++)
-      is_x_page[pg] = 1;
+      page_prot[pg] |= prot_bits;
   }
 
-  // First pass sets RX runs, second sets the rest RW.  Keeping the passes
-  // separate avoids ever asking Linux for writable+executable memory.
-  for (int want_x = 1; want_x >= 0; want_x--) {
-    size_t pg = 0;
-    while (pg < num_pages) {
-      if (is_x_page[pg] != want_x) {
-        pg++;
-        continue;
-      }
-      size_t run_end = pg;
-      while (run_end < num_pages && is_x_page[run_end] == want_x)
-        run_end++;
-      void *addr = (char *)mod->load_virtbase + pg * 0x1000;
-      size_t size = (run_end - pg) * 0x1000;
-      int prot = want_x ? (PROT_READ | PROT_EXEC) : (PROT_READ | PROT_WRITE);
-      if (mprotect(addr, size, prot) != 0)
-        fatal_error("Error: mprotect(%p, %zu, %s) failed: %s\n", addr, size,
-                    want_x ? "RX" : "RW", strerror(errno));
-      pg = run_end;
+  size_t pg = 0;
+  while (pg < num_pages) {
+    int prot = page_prot[pg] ? page_prot[pg] : (PROT_READ | PROT_WRITE);
+    size_t run_end = pg + 1;
+    while (run_end < num_pages) {
+      int next_prot = page_prot[run_end] ? page_prot[run_end] : (PROT_READ | PROT_WRITE);
+      if (next_prot != prot)
+        break;
+      run_end++;
     }
+    void *addr = (char *)mod->load_virtbase + pg * page_size;
+    size_t size = (run_end - pg) * page_size;
+    if (mprotect(addr, size, prot) != 0)
+      fatal_error("Error: mprotect(%p, %zu, 0x%x) failed: %s\n", addr, size,
+                  prot, strerror(errno));
+    pg = run_end;
   }
 
-  free(is_x_page);
+  free(page_prot);
 }
 
 int so_load(so_module *mod, const char *filename, void *base, size_t max_size) {
@@ -173,7 +173,8 @@ int so_load(so_module *mod, const char *filename, void *base, size_t max_size) {
     }
   }
 
-  mod->load_size = ALIGN_MEM(mod->load_size, 0x1000);
+  const size_t page_size = (size_t)sysconf(_SC_PAGESIZE);
+  mod->load_size = ALIGN_MEM(mod->load_size, page_size);
   if (max_size && mod->load_size > max_size) {
     res = -3;
     goto err_free_so;
